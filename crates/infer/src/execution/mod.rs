@@ -17,6 +17,7 @@ pub(crate) mod lfm3_serving;
 pub(crate) mod ling3_serving;
 pub(crate) mod muse_glimmer_serving;
 pub(crate) mod nemotron3_serving;
+pub(crate) mod nemotron_decision_serving;
 pub(crate) mod qwen38_flash_next_serving;
 pub mod scheduler;
 pub(crate) mod serving;

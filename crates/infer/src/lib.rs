@@ -65,6 +65,9 @@ pub mod muse_glimmer;
 /// Nemotron 3 hybrid Mamba/attention/MoE model support.
 pub mod nemotron3;
 
+/// Nemotron 3.5 Decision (Ministral 3 bidirectional) model support.
+pub mod nemotron_decision;
+
 /// DeepSeek V4 expert storage preparation and memory-bounded execution support.
 pub mod deepseek4;
 

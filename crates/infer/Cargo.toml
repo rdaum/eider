@@ -77,6 +77,10 @@ name = "nemotron3_speculative_decode"
 harness = false
 
 [[bench]]
+name = "nemotron35_decision"
+harness = false
+
+[[bench]]
 name = "bitnet_decode"
 harness = false
 

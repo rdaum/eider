@@ -33,3 +33,4 @@ pub(crate) mod sm12x_mma;
 pub(crate) mod w4a16_matvec_oxide;
 
 pub(crate) mod nemotron3_ssd;
+pub mod nemotron_decision;

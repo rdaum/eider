@@ -73,6 +73,8 @@ fn main() {
     let ngram_object = format!("{out_dir}/ngram.o");
     let dory_flash_object = format!("{out_dir}/dory_flash_attention.o");
     let dory_object = format!("{out_dir}/dory.o");
+    let nemotron_decision_flash_object = format!("{out_dir}/nemotron_decision_flash.o");
+    let nemotron_decision_object = format!("{out_dir}/nemotron_decision.o");
     let lfm3_object = format!("{out_dir}/lfm3.o");
     let inkling2_object = format!("{out_dir}/inkling2.o");
     let lfm2_object = format!("{out_dir}/lfm2.o");
@@ -519,6 +521,7 @@ fn main() {
 
     let mut archive_objects = vec![
         dory_object.as_str(),
+        nemotron_decision_object.as_str(),
         lfm2_object.as_str(),
         lfm3_object.as_str(),
         inkling2_object.as_str(),
@@ -558,9 +561,58 @@ fn main() {
             .expect("failed to run nvcc for Dory FlashAttention");
         assert!(status.success(), "nvcc failed to build Dory FlashAttention");
         archive_objects.push(dory_flash_object.as_str());
+        let nd_flash_status = std::process::Command::new(format!("{cuda_root}/bin/nvcc"))
+            .args([
+                "-std=c++17",
+                "-O3",
+                "--use_fast_math",
+                "--expt-relaxed-constexpr",
+                "--generate-code=arch=compute_121a,code=sm_121a",
+                "-I",
+            ])
+            .arg(&cutlass_include)
+            .args([
+                "-c",
+                "native/nemotron_decision_flash.cu",
+                "-o",
+                &nemotron_decision_flash_object,
+            ])
+            .status()
+            .expect("failed to run nvcc for Nemotron Decision FlashAttention");
+        assert!(
+            nd_flash_status.success(),
+            "nvcc failed to build Nemotron Decision FlashAttention"
+        );
+        archive_objects.push(nemotron_decision_flash_object.as_str());
     }
     println!("cargo:rerun-if-changed=native/dory_flash_attention.cu");
+    println!("cargo:rerun-if-changed=native/nemotron_decision_flash.cu");
     println!("cargo:rerun-if-changed=native/vendor/flash-attention");
+    let nd_status = std::process::Command::new(format!("{cuda_root}/bin/nvcc"))
+        .arg(if flash_attention {
+            "-DEIDER_FLASH_ATTENTION=1"
+        } else {
+            "-DEIDER_FLASH_ATTENTION=0"
+        })
+        .args([
+            "-std=c++17",
+            "-O3",
+            "--fmad=false",
+            "--generate-code=arch=compute_121a,code=sm_121a",
+            "-I",
+            &cuda_include,
+            "-c",
+            "native/nemotron_decision.cu",
+            "-o",
+            &nemotron_decision_object,
+        ])
+        .status()
+        .expect("failed to run nvcc for Nemotron Decision kernels");
+    assert!(
+        nd_status.success(),
+        "nvcc failed to build Nemotron Decision kernels"
+    );
+    println!("cargo:rerun-if-changed=native/nemotron_decision.cu");
     let dory_status = std::process::Command::new(format!("{cuda_root}/bin/nvcc"))
         .arg(if flash_attention {
             "-DEIDER_FLASH_ATTENTION=1"

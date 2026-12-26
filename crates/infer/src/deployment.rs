@@ -16,6 +16,7 @@ use crate::execution::lfm2_serving::Lfm2ChatService;
 use crate::execution::lfm3_serving::Lfm3ChatService;
 use crate::execution::ling3_serving::Ling3ChatService;
 use crate::execution::muse_glimmer_serving::MuseGlimmerChatService;
+use crate::execution::nemotron_decision_serving::NemotronDecisionService;
 use crate::execution::nemotron3_serving::Nemotron3ChatService;
 use crate::execution::qwen38_flash_next_serving::Qwen38FlashNextChatService;
 use crate::execution::serving::Qwen36ChatService;
@@ -28,6 +29,7 @@ use crate::lfm2::Lfm2Model;
 use crate::lfm3::Lfm3Model;
 use crate::ling3::Ling3Model;
 use crate::muse_glimmer::MuseGlimmerModel;
+use crate::nemotron_decision::{NEMOTRON_DECISION_ARCHITECTURE, NemotronDecisionModel};
 use crate::nemotron3::{NEMOTRON_OMNI_ARCHITECTURE, Nemotron3Manifest, Nemotron3Model};
 use crate::qwen3::qwen36::Qwen36TextModel;
 use crate::qwen38_flash_next::Qwen38FlashNextModel;
@@ -70,6 +72,8 @@ pub enum CheckpointArchitecture {
     Step37,
     /// Nemotron 3 hybrid.
     Nemotron3,
+    /// Nemotron 3.5 Decision (Ministral 3 bidirectional).
+    NemotronDecision,
     /// Gemma 4.
     Gemma4,
     /// Laguna-S-2.1.
@@ -103,6 +107,14 @@ pub fn checkpoint_architecture(model_dir: &Path) -> InferenceResult<CheckpointAr
         Nemotron3Manifest::from_config_str(&contents)
             .map_err(|error| InferenceError::Deployment(error.to_string()))?;
         return Ok(CheckpointArchitecture::Nemotron3);
+    }
+    if config
+        .architectures
+        .iter()
+        .flatten()
+        .any(|name| name == NEMOTRON_DECISION_ARCHITECTURE)
+    {
+        return Ok(CheckpointArchitecture::NemotronDecision);
     }
     match config.model_type.as_str() {
         "flint" => Ok(CheckpointArchitecture::Flint),
@@ -152,6 +164,7 @@ pub fn with_loaded_engine<R>(
         deepseek_expert_capacity,
         step_bf16_storage,
         nemotron_storage,
+        nemotron_decision_attention_layout,
         lfm2_compute_precision,
         dory_loops,
         ..
@@ -174,6 +187,17 @@ pub fn with_loaded_engine<R>(
         speculative_drafts = scheduler.speculative_drafts,
         "loading inference model"
     );
+    if architecture == CheckpointArchitecture::NemotronDecision {
+        let model = NemotronDecisionModel::load(&model_dir, nemotron_decision_attention_layout)?;
+        let scheduler = SchedulerConfig {
+            max_context_tokens: scheduler
+                .max_context_tokens
+                .min(model.config().max_input_tokens),
+            ..scheduler
+        };
+        let mut service = NemotronDecisionService::new(&model, scheduler)?;
+        return Ok(run(&mut service, GenerationConfig::default()));
+    }
     let template = match architecture {
         CheckpointArchitecture::Bonsai => {
             bonsai_chat_template(&model_dir).map_err(InferenceError::Deployment)?
@@ -377,6 +401,7 @@ pub fn with_loaded_engine<R>(
             )?;
             Ok(run(&mut service, defaults))
         }
+        CheckpointArchitecture::NemotronDecision => unreachable!("handled above"),
         CheckpointArchitecture::Gemma4 => {
             let mut defaults = defaults;
             defaults.sampling.temperature = 0.0;

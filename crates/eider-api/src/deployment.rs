@@ -1,5 +1,6 @@
 //! Supported-model resolution and immutable Hugging Face snapshot handling.
 
+use eider_inference::nemotron_decision::NEMOTRON_DECISION_ARCHITECTURE;
 use eider_inference::nemotron3::{NEMOTRON_OMNI_ARCHITECTURE, Nemotron3Manifest};
 use fs2::available_space;
 use futures::StreamExt;
@@ -64,7 +65,7 @@ fn default_speculative_drafts(model_type: &str) -> usize {
 
 fn default_max_active_sequences(model_type: &str) -> usize {
     match model_type {
-        "flint" | "inkling2_loop" => 1,
+        "flint" | "inkling2_loop" | "nemotron_decision" => 1,
         "gemma4" => 4,
         _ => 8,
     }
@@ -313,6 +314,20 @@ const CATALOGUE: &[ModelSpec] = &[
         },
     },
     ModelSpec {
+        id: "nemotron-3.5-decision-8b-nvfp4",
+        repository: "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
+        revision: "0fd7092f83574b762c23aef162fe79b1c651b368",
+        model_type: "nemotron_decision",
+        artifact_kind: ArtifactKind::None,
+        artifact_estimate_bytes: 0,
+        defaults: ServingDefaults {
+            served_model_name: "eider-nemotron3.5-decision-8b",
+            max_context_tokens: 131_072,
+            prefill_token_capacity: 4_096,
+            step_expert_capacity: 240,
+        },
+    },
+    ModelSpec {
         id: "nemotron-3-puzzle-75b-a9b",
         repository: "nvidia/NVIDIA-Nemotron-Labs-3-Puzzle-75B-A9B-NVFP4",
         revision: "1d370e47fbc56d1019a471c2339663cdbbb5236f",
@@ -391,7 +406,10 @@ pub async fn resolve_catalogue_model(id: &str, offline: bool) -> Result<Resolved
     let artifact_dir = artifact_dir(spec.repository, spec.revision, spec.artifact_kind)?;
     let metadata_root = fetch_metadata_root(&repository, spec, offline).await?;
     validate_checkpoint(&metadata_root, spec.model_type)?;
-    if !matches!(spec.model_type, "bitnet" | "dory" | "lfm3") {
+    if !matches!(
+        spec.model_type,
+        "bitnet" | "dory" | "lfm3" | "nemotron_decision"
+    ) {
         validate_weight_index(&metadata_root)?;
     }
     if !offline {
@@ -402,6 +420,8 @@ pub async fn resolve_catalogue_model(id: &str, offline: bool) -> Result<Resolved
         .revision(spec.revision)
         .allow_patterns(vec![
             "config.json".to_string(),
+            "decision.json".to_string(),
+            "decision_template.jinja".to_string(),
             "generation_config.json".to_string(),
             "tokenizer.json".to_string(),
             "tokenizer_config.json".to_string(),
@@ -607,7 +627,10 @@ async fn fetch_metadata_root(
                 spec.repository, spec.revision
             )
         })?;
-    if !matches!(spec.model_type, "bitnet" | "dory" | "lfm3") {
+    if !matches!(
+        spec.model_type,
+        "bitnet" | "dory" | "lfm3" | "nemotron_decision"
+    ) {
         repository
             .download_file()
             .filename("model.safetensors.index.json")
@@ -684,6 +707,8 @@ fn required_snapshot_path(path: &str) -> bool {
     matches!(
         path,
         "config.json"
+            | "decision.json"
+            | "decision_template.jinja"
             | "generation_config.json"
             | "tokenizer.json"
             | "tokenizer_config.json"
@@ -809,6 +834,7 @@ pub fn resolve_local_model(model_dir: impl Into<PathBuf>) -> Result<ResolvedMode
             | "step3p7"
             | "nemotron_h"
             | "nemotron_h_puzzle"
+            | "nemotron_decision"
             | "gemma4"
             | "laguna"
             | "deepseek_v4"
@@ -833,11 +859,13 @@ pub fn resolve_local_model(model_dir: impl Into<PathBuf>) -> Result<ResolvedMode
                 "bailing_hybrid" => 4_096,
                 "bonsai" => 65_536,
                 "qwen3_8_flash_next" | "dory" => 262_144,
+                "nemotron_decision" => 131_072,
                 _ => 32_768,
             },
             prefill_token_capacity: match model_type.as_str() {
                 "flint" => 256,
                 "dory" => 2_048,
+                "nemotron_decision" => 4_096,
                 "lfm2_moe" => 1_024,
                 "lfm3" => 256,
                 "bailing_hybrid" => 4,
@@ -885,6 +913,14 @@ fn checkpoint_model_type(checkpoint_dir: &Path) -> Result<String, String> {
     {
         Nemotron3Manifest::from_config_str(&contents).map_err(|error| error.to_string())?;
         return Ok("nemotron_h".to_string());
+    }
+    if config
+        .architectures
+        .iter()
+        .flatten()
+        .any(|name| name == NEMOTRON_DECISION_ARCHITECTURE)
+    {
+        return Ok("nemotron_decision".to_string());
     }
     Ok(config.model_type)
 }
@@ -969,6 +1005,17 @@ fn validate_runtime_files(checkpoint_dir: &Path, model_type: &str) -> Result<(),
         let path = checkpoint_dir.join("flint-nvfp4.gguf");
         eider_inference::flint::FlintConfig::open(&path).map_err(|e| e.to_string())?;
         return Ok(());
+    }
+    if model_type == "nemotron_decision" {
+        for filename in ["decision.json", "decision_template.jinja"] {
+            let path = checkpoint_dir.join(filename);
+            if !path.is_file() {
+                return Err(format!(
+                    "required Nemotron Decision file is missing: {}",
+                    path.display()
+                ));
+            }
+        }
     }
     validate_weight_index(checkpoint_dir)?;
     let index_path = checkpoint_dir.join("model.safetensors.index.json");
@@ -1336,6 +1383,41 @@ mod tests {
             resolve_local_model(fixture.path())
                 .unwrap_err()
                 .contains("text configuration")
+        );
+    }
+
+    #[test]
+    fn catalogue_pins_nemotron_decision_nvfp4_and_resolves_local_fixture() {
+        let spec = catalogue_model("nemotron-3.5-decision-8b-nvfp4").unwrap();
+        assert_eq!(
+            spec.repository,
+            "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
+        );
+        assert_eq!(spec.revision, "0fd7092f83574b762c23aef162fe79b1c651b368");
+        assert_eq!(spec.model_type, "nemotron_decision");
+        assert_eq!(spec.artifact_kind, ArtifactKind::None);
+        assert_eq!(
+            spec.defaults.served_model_name,
+            "eider-nemotron3.5-decision-8b"
+        );
+        assert_eq!(spec.defaults.max_context_tokens, 131_072);
+        assert_eq!(default_max_active_sequences(spec.model_type), 1);
+
+        let fixture = CheckpointFixture::new_single("ministral3");
+        std::fs::write(
+            fixture.path().join("config.json"),
+            r#"{"model_type":"ministral3","architectures":["NemotronForDecision"]}"#,
+        )
+        .unwrap();
+        std::fs::write(fixture.path().join("decision.json"), "{}").unwrap();
+        std::fs::write(fixture.path().join("decision_template.jinja"), "").unwrap();
+
+        let resolved = resolve_local_model(fixture.path()).expect("resolve Nemotron Decision");
+        assert_eq!(resolved.preparation, ArtifactKind::None);
+        assert_eq!(resolved.defaults.max_context_tokens, 131_072);
+        assert_eq!(
+            eider_inference::checkpoint_architecture(&fixture.path()).unwrap(),
+            eider_inference::CheckpointArchitecture::NemotronDecision
         );
     }
 

@@ -4,6 +4,7 @@ use eider_api::deployment::{ArtifactKind, resolve_catalogue_model, resolve_local
 use eider_api::metrics::{TokenRateSampler, metrics as server_metrics};
 use eider_api::{ApiConfig, InferenceActor, InferenceActorConfig, serve_with_shutdown};
 use eider_inference::metrics::metrics as infer_metrics;
+use eider_inference::nemotron_decision::NemotronDecisionAttentionLayout;
 use eider_inference::nemotron3::{
     GemmPrecision, MambaSsmDtype, Nemotron3Bf16Storage, Nemotron3Fp8Storage,
     Nemotron3KvCacheStorage, Nemotron3StorageConfig,
@@ -152,6 +153,21 @@ impl From<NemotronFp8StorageArg> for Nemotron3Fp8Storage {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DecisionAttentionLayoutArg {
+    StateSeesOwnQuestion,
+    StateSeesNoQuestions,
+}
+
+impl From<DecisionAttentionLayoutArg> for NemotronDecisionAttentionLayout {
+    fn from(value: DecisionAttentionLayoutArg) -> Self {
+        match value {
+            DecisionAttentionLayoutArg::StateSeesOwnQuestion => Self::StateSeesOwnQuestion,
+            DecisionAttentionLayoutArg::StateSeesNoQuestions => Self::StateSeesNoQuestions,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(about = "Serve Eider through the OpenAI Responses API")]
 struct Args {
@@ -197,6 +213,10 @@ struct Args {
     /// Maximum live branches in one native decision group.
     #[arg(long, default_value_t = 8)]
     decision_branch_capacity: usize,
+
+    /// Attention layout override for Nemotron 3.5 Decision checkpoints.
+    #[arg(long, value_enum)]
+    decision_attention_layout: Option<DecisionAttentionLayoutArg>,
 
     /// Validated calibration artifact for the exact decision model.
     #[arg(long, value_name = "FILE")]
@@ -447,6 +467,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         compute_precision: args.nemotron_compute_precision.into(),
         mamba_ssm_dtype: args.nemotron_mamba_ssm_dtype.map(Into::into),
     };
+    actor_config.engine.nemotron_decision_attention_layout =
+        args.decision_attention_layout.map(Into::into);
     let actor = InferenceActor::spawn(actor_config)
         .map_err(|error| format!("failed to initialise inference: {}", error.message))?;
     startup_complete.store(true, Ordering::Release);

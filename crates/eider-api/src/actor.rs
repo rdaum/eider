@@ -4,7 +4,6 @@ use crate::metrics::{FinishReason, ServerEndpoint, metrics as server_metrics};
 use crate::protocol::{ApiError, InferenceEvent, InferenceFinished};
 use eider_inference::metrics::metrics as infer_metrics;
 use eider_inference::{InferenceEngineConfig, with_loaded_engine};
-use eider_runtime::chat::CheckpointChatTemplate;
 use eider_runtime::decision::{
     DecisionCompletion, DecisionPromptCompiler, DecisionPromptRequest, DecisionRequest,
 };
@@ -161,11 +160,7 @@ impl InferenceActor {
                 "actor event capacity must be greater than zero",
             ));
         }
-        let decision_template = CheckpointChatTemplate::from_model_dir(&config.engine.model_dir)
-            .map_err(|error| {
-                ApiError::server(format!("failed to load decision template: {error}"))
-            })?;
-        let decision_compiler = DecisionPromptCompiler::new(decision_template);
+        let decision_compiler = DecisionPromptCompiler::from_model_dir(&config.engine.model_dir);
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let event_capacity = config.event_capacity;

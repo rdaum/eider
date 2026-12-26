@@ -21,6 +21,7 @@ pub use kernels::ggml_blocks::{GgmlGemmWorkspace, GgmlWeights};
 pub use kernels::inkling2;
 pub use kernels::lfm3;
 pub use kernels::lilicorr;
+pub use kernels::nemotron_decision;
 pub use kernels::sink_attention::{
     RELATIVE_FLASH_ROWS, RelativeBias, RelativeKv, ReplayPosition, SinkAttentionCache,
     SinkAttentionDecodeBatch, SinkAttentionRewind, SinkAttentionWorkspace,
@@ -190,6 +191,7 @@ pub use kernels::non_gemm::{
     quantize_fp8_e4m3_bf16_channel_scaled_into_on_stream,
     quantize_fp8_e4m3_dynamic_f32_batch_into_on_stream,
     quantize_fp8_e4m3_dynamic_f32_into_on_stream, quantize_fp8_e4m3_f32_into_on_stream,
+    quantize_fp8_e4m3_f32_prefix_into_on_stream,
     quantize_nvfp4_col_major_f32_device_into_on_stream,
     quantize_nvfp4_simple_scales_f32_into_on_stream,
     quantize_nvfp4_vector_simple_scales_f32_into_on_stream,

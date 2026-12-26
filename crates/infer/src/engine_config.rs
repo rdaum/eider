@@ -1,5 +1,6 @@
 //! Inference-owned configuration for loading a model engine.
 
+use crate::nemotron_decision::NemotronDecisionAttentionLayout;
 use crate::nemotron3::Nemotron3StorageConfig;
 use crate::qwen3::qwen36::{Qwen36Bf16StorageConfig, Qwen36Fp8Storage};
 use crate::step37::Step37Bf16StorageConfig;
@@ -44,6 +45,8 @@ pub struct InferenceEngineConfig {
     pub lfm2_compute_precision: eider_cuda::GemmPrecision,
     /// Nemotron storage policy.
     pub nemotron_storage: Nemotron3StorageConfig,
+    /// Optional attention-layout override for Nemotron 3.5 Decision checkpoints.
+    pub nemotron_decision_attention_layout: Option<NemotronDecisionAttentionLayout>,
 }
 
 impl InferenceEngineConfig {
@@ -68,6 +71,7 @@ impl InferenceEngineConfig {
             dory_loops: None,
             lfm2_compute_precision: eider_cuda::GemmPrecision::F32,
             nemotron_storage: Nemotron3StorageConfig::default(),
+            nemotron_decision_attention_layout: None,
         }
     }
 }

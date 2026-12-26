@@ -11676,6 +11676,46 @@ pub fn quantize_fp8_e4m3_f32_into_on_stream(
     }
 }
 
+/// Quantizes the leading `count` elements of `input` into E4M3 FP8 bytes using
+/// `input_scale`.
+pub fn quantize_fp8_e4m3_f32_prefix_into_on_stream(
+    input: &DeviceBuffer<f32>,
+    mut output: DeviceOutput<'_, u8>,
+    count: usize,
+    input_scale: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    if count == 0 || count > u32::MAX as usize || input.len() < count || output.len() < count {
+        return Err(Error::Shape {
+            label: "FP8 prefix activation quantization buffers",
+            expected: format!("non-empty count <= {} within input and output", u32::MAX),
+            actual: format!(
+                "count={count} input={} output={}",
+                input.len(),
+                output.len()
+            ),
+        });
+    }
+    if !input_scale.is_finite() || input_scale <= 0.0 {
+        return Err(Error::Format {
+            label: "FP8 activation input_scale",
+            detail: format!("expected positive finite scale, got {input_scale}"),
+        });
+    }
+    unsafe {
+        check_cuda(
+            "infer_quantize_fp8_e4m3_f32_on_stream",
+            ffi::infer_quantize_fp8_e4m3_f32_on_stream(
+                input.ptr,
+                output.buffer_mut().ptr,
+                count as u32,
+                input_scale,
+                stream.as_raw(),
+            ),
+        )
+    }
+}
+
 /// Quantizes a row-major BF16 matrix to E4M3 with one scale per row.
 pub fn quantize_fp8_e4m3_bf16_channel_scaled_into_on_stream(
     input: &DeviceBuffer<u16>,

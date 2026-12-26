@@ -23,8 +23,8 @@ use tokio::net::TcpListener;
 
 const MIN_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 const REQUEST_BODY_BYTES_PER_CONTEXT_TOKEN: usize = 32;
-const DECISION_MAX_LOGICAL_INPUT_TOKENS: usize = 64 * 1024;
-const DECISION_MAX_BRANCH_INPUT_TOKENS: usize = 32 * 1024;
+const DECISION_MAX_LOGICAL_INPUT_TOKENS: usize = 131_072;
+const DECISION_MAX_BRANCH_INPUT_TOKENS: usize = 131_072;
 const DECISION_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// HTTP-facing configuration independent of model execution limits.

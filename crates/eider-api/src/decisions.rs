@@ -276,7 +276,9 @@ impl DecisionCalibration {
                 ),
             ));
         }
-        if self.prompt_format != eider_runtime::decision::DECISION_PROMPT_FORMAT {
+        if self.prompt_format != eider_runtime::decision::DECISION_PROMPT_FORMAT
+            && self.prompt_format != eider_runtime::decision::NEMOTRON_DECISION_PROMPT_FORMAT
+        {
             return Err(ApiError::invalid(
                 "decision_calibration",
                 format!("unsupported prompt format {:?}", self.prompt_format),
