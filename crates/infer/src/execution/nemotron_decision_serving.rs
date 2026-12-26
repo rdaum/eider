@@ -1,8 +1,10 @@
 //! Serving engine for Nemotron 3.5 Decision (`NemotronForDecision`).
 
 use crate::nemotron_decision::{
-    NemotronDecisionAttentionLayout, NemotronDecisionModel, NemotronDecisionWorkspace,
+    NemotronDecisionAttentionLayout, NemotronDecisionModel, NemotronDecisionPrefixCache,
+    NemotronDecisionWorkspace,
 };
+use eider_runtime::cache::SequenceCacheConfig;
 use eider_runtime::decision::{
     DecisionBranchLogits, DecisionCompletion, DecisionPromptQuestion, DecisionRequest,
     DecisionTimings, DecisionUsage, answers_from_logits_with_temperatures,
@@ -15,7 +17,7 @@ use eider_runtime::engine::{
 use eider_runtime::request::ChatRequest;
 use eider_runtime::scheduler::SchedulerConfig;
 use std::collections::{BTreeMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 struct ActiveDecision {
     request: DecisionRequest,
@@ -28,6 +30,7 @@ struct ActiveDecision {
 pub struct NemotronDecisionService<'m> {
     model: &'m NemotronDecisionModel,
     workspace: NemotronDecisionWorkspace,
+    prefixes: NemotronDecisionPrefixCache,
     config: SchedulerConfig,
     next_id: u64,
     queue: VecDeque<EngineRequestId>,
@@ -35,21 +38,29 @@ pub struct NemotronDecisionService<'m> {
 }
 
 impl<'m> NemotronDecisionService<'m> {
-    /// Creates a decision serving engine around a loaded Nemotron Decision model.
-    pub fn new(
+    /// Creates a decision serving engine honoring the configured prefix-cache
+    /// device-memory budget (`--retained-prefix-gib`).
+    pub fn new_with_cache_config(
         model: &'m NemotronDecisionModel,
         config: SchedulerConfig,
+        sequence_cache: SequenceCacheConfig,
     ) -> crate::InferenceResult<Self> {
         let initial_cap = config.prefill_token_capacity.clamp(512, 8192);
         let workspace = model.new_workspace(initial_cap)?;
         Ok(Self {
             model,
             workspace,
+            prefixes: NemotronDecisionPrefixCache::new(sequence_cache.max_retained_bytes),
             config,
             next_id: 1,
             queue: VecDeque::new(),
             active: BTreeMap::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_prefix_count(&self) -> usize {
+        self.prefixes.len()
     }
 
     fn advance_one(
@@ -61,6 +72,28 @@ impl<'m> NemotronDecisionService<'m> {
         let prefix = &group.request.prefix_tokens;
         let max_branches = self.config.decision_branch_capacity.clamp(1, 64);
         let token_budget = self.config.prefill_token_capacity.max(1);
+
+        let prefix_ready =
+            if c.attention_layout == NemotronDecisionAttentionLayout::StateSeesNoQuestions {
+                if self.workspace.has_cached_prefix(prefix) {
+                    self.prefixes.touch(prefix);
+                    true
+                } else if self.prefixes.enabled() {
+                    let started = Instant::now();
+                    let hit = self
+                        .prefixes
+                        .restore_exact(self.model, &mut self.workspace, prefix)
+                        .map_err(|error| error.to_string())?;
+                    if hit {
+                        group.timings.branch_fork += started.elapsed();
+                    }
+                    hit
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
 
         let wave_count = match c.attention_layout {
             NemotronDecisionAttentionLayout::StateSeesOwnQuestion => {
@@ -77,11 +110,7 @@ impl<'m> NemotronDecisionService<'m> {
                 count.max(1)
             }
             NemotronDecisionAttentionLayout::StateSeesNoQuestions => {
-                let mut total = if group.next_branch == 0 {
-                    prefix.len()
-                } else {
-                    0
-                };
+                let mut total = if prefix_ready { 0 } else { prefix.len() };
                 let mut count = 0usize;
                 let mut candidates = 0usize;
                 for branch in remaining.iter().take(max_branches) {
@@ -117,7 +146,32 @@ impl<'m> NemotronDecisionService<'m> {
                 .score_shared_state_wave(&mut self.workspace, prefix, &suffixes),
         }
         .map_err(|error| error.to_string())?;
-        group.timings.branch_inference += started.elapsed();
+        let wave_elapsed = started.elapsed();
+
+        if c.attention_layout == NemotronDecisionAttentionLayout::StateSeesNoQuestions
+            && !prefix_ready
+        {
+            // A cold shared-state wave fuses prefix and suffix tokens into one
+            // pass; split wall-clock time proportionally so `shared_prefill`
+            // reflects cold state work without inflating `branch_fork`.
+            let suffix_tokens: usize = wave.iter().map(|branch| branch.suffix_tokens.len()).sum();
+            let total_tokens = prefix.len() + suffix_tokens;
+            let prefix_nanos =
+                (wave_elapsed.as_nanos() * prefix.len() as u128) / total_tokens.max(1) as u128;
+            let prefix_time = Duration::from_nanos(prefix_nanos.min(u64::MAX as u128) as u64);
+            group.timings.shared_prefill += prefix_time;
+            group.timings.branch_inference += wave_elapsed.saturating_sub(prefix_time);
+
+            if self.prefixes.enabled() {
+                let retain_started = Instant::now();
+                self.prefixes
+                    .retain(self.model, &self.workspace, prefix)
+                    .map_err(|error| error.to_string())?;
+                group.timings.shared_prefill += retain_started.elapsed();
+            }
+        } else {
+            group.timings.branch_inference += wave_elapsed;
+        }
 
         for (branch, all_logits) in wave.iter().zip(raw_outputs) {
             let selected = self

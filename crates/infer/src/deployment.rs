@@ -195,7 +195,8 @@ pub fn with_loaded_engine<R>(
                 .min(model.config().max_input_tokens),
             ..scheduler
         };
-        let mut service = NemotronDecisionService::new(&model, scheduler)?;
+        let mut service =
+            NemotronDecisionService::new_with_cache_config(&model, scheduler, sequence_cache)?;
         return Ok(run(&mut service, GenerationConfig::default()));
     }
     let template = match architecture {
