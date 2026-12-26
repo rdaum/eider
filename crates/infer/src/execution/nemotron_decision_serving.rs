@@ -50,7 +50,7 @@ impl<'m> NemotronDecisionService<'m> {
         Ok(Self {
             model,
             workspace,
-            prefixes: NemotronDecisionPrefixCache::new(sequence_cache.max_retained_bytes),
+            prefixes: model.new_prefix_cache(sequence_cache.max_retained_bytes),
             config,
             next_id: 1,
             queue: VecDeque::new(),

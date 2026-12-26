@@ -28,10 +28,13 @@ use eider_runtime::decision::DecisionPromptCompiler;
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const PROJECTION_CHUNK_ROWS: usize = 1024;
 const PLAN_CACHE_LIMIT: usize = 128;
 const EXECUTION_CACHE_LIMIT: usize = 8;
+
+static NEXT_MODEL_ID: AtomicU64 = AtomicU64::new(1);
 
 struct ProjectionPlans {
     hidden_size: usize,
@@ -367,6 +370,7 @@ struct WaveExecution {
 
 /// Resident Nemotron 3.5 Decision weights and compact label readout head.
 pub struct NemotronDecisionModel {
+    model_id: u64,
     config: NemotronDecisionConfig,
     pub(super) stream: CudaStream,
     lt: CublasLt,
@@ -385,6 +389,7 @@ pub struct NemotronDecisionWorkspace {
     executions: Vec<WaveExecution>,
     execution_epoch: (u64, u64),
     buffer_epoch: u64,
+    model_id: u64,
     hidden_size: usize,
     q_width: usize,
     pub(super) kv_width: usize,
@@ -511,7 +516,9 @@ impl NemotronDecisionModel {
             });
         }
 
+        let model_id = NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
+            model_id,
             config,
             stream,
             lt,
@@ -523,6 +530,24 @@ impl NemotronDecisionModel {
             label_head,
             layers,
         })
+    }
+
+    pub(super) fn model_id(&self) -> u64 {
+        self.model_id
+    }
+
+    pub(super) fn check_workspace(&self, ws: &NemotronDecisionWorkspace) -> Result<()> {
+        if ws.model_id != self.model_id {
+            return Err(invalid(
+                "NemotronDecisionWorkspace belongs to a different NemotronDecisionModel instance",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Creates a bounded LRU shared-state prefix cache bound to this model instance.
+    pub fn new_prefix_cache(&self, budget: usize) -> NemotronDecisionPrefixCache {
+        NemotronDecisionPrefixCache::new(self, budget)
     }
 
     /// Returns the validated checkpoint configuration.
@@ -556,6 +581,7 @@ impl NemotronDecisionModel {
             executions: Vec::new(),
             execution_epoch: (0, 0),
             buffer_epoch: 0,
+            model_id: self.model_id,
             hidden_size: h,
             q_width,
             kv_width,
@@ -603,6 +629,7 @@ impl NemotronDecisionModel {
         prefix_tokens: &[u32],
         suffixes: &[&[u32]],
     ) -> Result<Vec<Vec<f32>>> {
+        self.check_workspace(ws)?;
         if prefix_tokens.is_empty() || suffixes.is_empty() {
             return Err(invalid(
                 "decision wave requires non-empty prefix and suffixes",
@@ -684,6 +711,7 @@ impl NemotronDecisionModel {
         prefix_tokens: &[u32],
         suffixes: &[&[u32]],
     ) -> Result<Vec<Vec<f32>>> {
+        self.check_workspace(ws)?;
         if prefix_tokens.is_empty() || suffixes.is_empty() {
             return Err(invalid(
                 "shared-state wave requires non-empty prefix and suffixes",
@@ -1935,5 +1963,82 @@ mod tests {
             model.extract_branch_logits(&og1[0], big_ids).unwrap(),
             model.extract_branch_logits(&og2[0], big_ids).unwrap()
         );
+
+        // Cross-model isolation: workspaces and prefix caches are bound to the
+        // loaded model instance and must reject reuse against another model.
+        let other_model = NemotronDecisionModel::load(
+            Path::new(&model_dir),
+            Some(NemotronDecisionAttentionLayout::StateSeesNoQuestions),
+        )
+        .expect("load second model instance");
+        let mut other_ws = other_model.new_workspace(512).expect("other ws");
+        let mut cache_a = model.new_prefix_cache(256 * 1024 * 1024);
+        cache_a
+            .retain(&model, &ws, &grown_req.prefix_tokens)
+            .expect("retain in cache_a");
+        assert_eq!(cache_a.len(), 1);
+        let disabled_cache_a = model.new_prefix_cache(0);
+
+        // Warmed graphs and workspaces from `model` must be rejected by `other_model`.
+        assert!(
+            other_model
+                .score_own_question_wave(&mut own_ws, &grown_req.prefix_tokens, &big_suffix)
+                .is_err(),
+            "other_model must reject OwnQuestion workspace belonging to model"
+        );
+        assert!(
+            other_model
+                .score_shared_state_wave(&mut ws, &grown_req.prefix_tokens, &big_suffix)
+                .is_err(),
+            "other_model must reject SharedState workspace belonging to model"
+        );
+        // Prefix cache bound to `model` must reject `other_model` even with `other_ws`
+        // (and even when disabled), and must also reject `model` + `other_ws`.
+        assert!(
+            cache_a
+                .restore_exact(&other_model, &mut other_ws, &grown_req.prefix_tokens)
+                .is_err(),
+            "cache_a must reject restore_exact on other_model"
+        );
+        assert!(
+            !other_ws.has_cached_prefix(&grown_req.prefix_tokens),
+            "rejected restore_exact must not populate other_ws"
+        );
+        assert!(
+            cache_a
+                .retain(&other_model, &other_ws, &grown_req.prefix_tokens)
+                .is_err(),
+            "cache_a must reject retain on other_model"
+        );
+        assert!(
+            cache_a
+                .restore_exact(&model, &mut other_ws, &grown_req.prefix_tokens)
+                .is_err(),
+            "cache_a must reject mismatched workspace even when model matches"
+        );
+        assert!(
+            cache_a
+                .retain(&model, &other_ws, &grown_req.prefix_tokens)
+                .is_err(),
+            "cache_a retain must reject mismatched workspace"
+        );
+        let mut disabled_cache_a = disabled_cache_a;
+        assert!(
+            disabled_cache_a
+                .restore_exact(&other_model, &mut other_ws, &grown_req.prefix_tokens)
+                .is_err(),
+            "disabled prefix cache must still reject other_model"
+        );
+        assert!(
+            disabled_cache_a
+                .retain(&other_model, &other_ws, &grown_req.prefix_tokens)
+                .is_err(),
+            "disabled prefix cache retain must still reject other_model"
+        );
+        // Using `other_model` with its own workspace continues to work normally.
+        let other_out = other_model
+            .score_shared_state_wave(&mut other_ws, &short_req.prefix_tokens, &own_s1)
+            .expect("other_model with own workspace");
+        assert!(!other_out.is_empty());
     }
 }

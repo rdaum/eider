@@ -5,6 +5,7 @@
 //! exact token sequence lets interleaved decision requests reuse state KV pages
 //! without recomputing the shared state.
 
+use super::config::invalid;
 use super::{LayerKv, NemotronDecisionModel, NemotronDecisionWorkspace};
 use eider_cuda::{DeviceBuffer, Result};
 
@@ -15,8 +16,10 @@ struct Entry {
     used: u64,
 }
 
-/// Device-memory-bounded LRU cache of bidirectional shared-state KV tables.
+/// Device-memory-bounded LRU cache of bidirectional shared-state KV tables,
+/// bound to a single loaded [`NemotronDecisionModel`] instance.
 pub struct NemotronDecisionPrefixCache {
+    model_id: u64,
     budget: usize,
     bytes: usize,
     clock: u64,
@@ -24,14 +27,29 @@ pub struct NemotronDecisionPrefixCache {
 }
 
 impl NemotronDecisionPrefixCache {
-    /// Creates a cache bounded by `budget` device bytes (0 disables retention).
-    pub fn new(budget: usize) -> Self {
+    /// Creates a cache bound to `model` and bounded by `budget` device bytes
+    /// (0 disables retention).
+    pub fn new(model: &NemotronDecisionModel, budget: usize) -> Self {
         Self {
+            model_id: model.model_id(),
             budget,
             bytes: 0,
             clock: 0,
             entries: Vec::new(),
         }
+    }
+
+    fn check_binding(
+        &self,
+        model: &NemotronDecisionModel,
+        ws: &NemotronDecisionWorkspace,
+    ) -> Result<()> {
+        if self.model_id != model.model_id() {
+            return Err(invalid(
+                "NemotronDecisionPrefixCache belongs to a different NemotronDecisionModel instance",
+            ));
+        }
+        model.check_workspace(ws)
     }
 
     /// Returns true when prefix retention is enabled.
@@ -76,6 +94,7 @@ impl NemotronDecisionPrefixCache {
         ws: &mut NemotronDecisionWorkspace,
         tokens: &[u32],
     ) -> Result<bool> {
+        self.check_binding(model, ws)?;
         if tokens.is_empty() {
             return Ok(false);
         }
@@ -129,6 +148,7 @@ impl NemotronDecisionPrefixCache {
         ws: &NemotronDecisionWorkspace,
         tokens: &[u32],
     ) -> Result<()> {
+        self.check_binding(model, ws)?;
         if !self.enabled()
             || tokens.is_empty()
             || !ws.has_cached_prefix(tokens)
