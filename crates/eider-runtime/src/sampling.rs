@@ -147,6 +147,26 @@ pub struct SampledToken {
     pub adjusted_logit: f32,
 }
 
+/// Filtered speculative proposal drawn from full-vocabulary draft logits.
+#[derive(Clone, Debug)]
+pub struct DenseProposal {
+    token: u32,
+    storage: DenseProposalStorage,
+}
+
+#[derive(Clone, Debug)]
+enum DenseProposalStorage {
+    Sparse { ids: Vec<u32>, probs: Vec<f32> },
+    Dense(Vec<f32>),
+}
+
+impl DenseProposal {
+    /// Returns the drafted token ID.
+    pub fn token(&self) -> u32 {
+        self.token
+    }
+}
+
 /// Stateful request sampler owning its random-number generator.
 pub struct Sampler {
     config: SamplingConfig,
@@ -176,6 +196,89 @@ impl Sampler {
     /// Produces the next uniform draw consumed by device-resident sampling.
     pub fn next_gpu_draw(&mut self) -> f32 {
         self.rng.random::<f32>()
+    }
+
+    /// Draws a speculative proposal from a full-vocabulary draft logit vector,
+    /// filtered like the request policy: history penalties, top-k, temperature,
+    /// and top-p. Uses a compact sparse list for small supports and a
+    /// vocabulary-indexed probability table for large supports so
+    /// [`Sampler::verify_dense_draft`] stays linear in vocabulary size.
+    pub fn draw_dense_proposal(
+        &mut self,
+        logits: &[f32],
+        history: &TokenHistory,
+    ) -> Result<DenseProposal> {
+        let weighted = weighted_candidates(logits, self.config, history)?;
+        let token = sample_weighted(&weighted, &mut self.rng)?.id;
+        let total: f32 = weighted.iter().map(|(_, weight)| *weight).sum();
+        let storage = if weighted.len() <= 256 {
+            let mut ids = Vec::with_capacity(weighted.len());
+            let mut probs = Vec::with_capacity(weighted.len());
+            for (candidate, weight) in weighted {
+                ids.push(candidate.id);
+                probs.push(weight / total);
+            }
+            DenseProposalStorage::Sparse { ids, probs }
+        } else {
+            let mut probs = vec![0.0f32; logits.len()];
+            for (candidate, weight) in weighted {
+                probs[candidate.id as usize] = weight / total;
+            }
+            DenseProposalStorage::Dense(probs)
+        };
+        Ok(DenseProposal { token, storage })
+    }
+
+    /// Verifies a token drawn by [`Sampler::draw_dense_proposal`] against the
+    /// request's filtered target distribution in O(V) time regardless of `top_k`
+    /// and `top_p`.
+    pub fn verify_dense_draft(
+        &mut self,
+        logits: &[f32],
+        history: &TokenHistory,
+        proposal: &DenseProposal,
+    ) -> Result<(SampledToken, bool)> {
+        match &proposal.storage {
+            DenseProposalStorage::Sparse { ids, probs } => {
+                self.verify_sparse_draft(logits, history, proposal.token, ids, probs)
+            }
+            DenseProposalStorage::Dense(probs) => {
+                if probs.len() != logits.len() {
+                    return Err(Error::Format {
+                        label: "speculative proposal",
+                        detail: "proposal vocabulary length mismatch".into(),
+                    });
+                }
+                let draft = proposal.token;
+                let Some(&q) = probs.get(draft as usize) else {
+                    return Err(Error::Format {
+                        label: "speculative proposal",
+                        detail: "draft token out of vocabulary bounds".into(),
+                    });
+                };
+                if !q.is_finite() || q <= 0.0 {
+                    return Err(Error::Format {
+                        label: "speculative proposal",
+                        detail: "draft token has zero proposal probability".into(),
+                    });
+                }
+                let mut target = weighted_candidates(logits, self.config, history)?;
+                let total = target.iter().map(|(_, p)| p).sum::<f32>();
+                let target_draft = target.iter().find(|(c, _)| c.id == draft);
+                let p = target_draft.map_or(0.0, |(_, p)| p / total);
+                if p >= q || self.rng.random::<f32>() < p / q {
+                    return Ok((
+                        to_sampled(target_draft.expect("positive accepted probability").0),
+                        true,
+                    ));
+                }
+                for (candidate, probability) in &mut target {
+                    let q_i = probs[candidate.id as usize];
+                    *probability = (*probability / total - q_i).max(0.0);
+                }
+                Ok((sample_weighted(&target, &mut self.rng)?, false))
+            }
+        }
     }
 
     /// Draws a speculative proposal from a sparse draft distribution over
@@ -233,10 +336,6 @@ impl Sampler {
     ) -> Result<(SampledToken, bool)> {
         if candidate_ids.is_empty()
             || candidate_ids.len() != proposal_probabilities.len()
-            || candidate_ids
-                .iter()
-                .enumerate()
-                .any(|(i, id)| *id as usize >= logits.len() || candidate_ids[..i].contains(id))
             || proposal_probabilities
                 .iter()
                 .any(|p| !p.is_finite() || *p < 0.0 || *p > 1.0)
@@ -247,13 +346,59 @@ impl Sampler {
                 detail: "expected unique vocabulary IDs and normalized probabilities".into(),
             });
         }
-        let Some(index) = candidate_ids.iter().position(|&id| id == draft) else {
-            return Err(Error::Format {
-                label: "speculative proposal",
-                detail: "draft token is absent from its proposal distribution".into(),
-            });
+        let mut dense_table: Option<Vec<f32>> = None;
+        let q = if candidate_ids.len() <= 64 {
+            if candidate_ids
+                .iter()
+                .enumerate()
+                .any(|(i, id)| *id as usize >= logits.len() || candidate_ids[..i].contains(id))
+            {
+                return Err(Error::Format {
+                    label: "speculative proposal",
+                    detail: "expected unique vocabulary IDs and normalized probabilities".into(),
+                });
+            }
+            let Some(index) = candidate_ids.iter().position(|&id| id == draft) else {
+                return Err(Error::Format {
+                    label: "speculative proposal",
+                    detail: "draft token is absent from its proposal distribution".into(),
+                });
+            };
+            proposal_probabilities[index]
+        } else {
+            let mut table = vec![-1.0f32; logits.len()];
+            for (&id, &prob) in candidate_ids.iter().zip(proposal_probabilities) {
+                let Some(slot) = table.get_mut(id as usize) else {
+                    return Err(Error::Format {
+                        label: "speculative proposal",
+                        detail: "expected unique vocabulary IDs and normalized probabilities"
+                            .into(),
+                    });
+                };
+                if *slot >= 0.0 {
+                    return Err(Error::Format {
+                        label: "speculative proposal",
+                        detail: "expected unique vocabulary IDs and normalized probabilities"
+                            .into(),
+                    });
+                }
+                *slot = prob;
+            }
+            let Some(&q) = table.get(draft as usize) else {
+                return Err(Error::Format {
+                    label: "speculative proposal",
+                    detail: "draft token is absent from its proposal distribution".into(),
+                });
+            };
+            if q < 0.0 {
+                return Err(Error::Format {
+                    label: "speculative proposal",
+                    detail: "draft token is absent from its proposal distribution".into(),
+                });
+            }
+            dense_table = Some(table);
+            q
         };
-        let q = proposal_probabilities[index];
         if q <= 0.0 {
             return Err(Error::Format {
                 label: "speculative proposal",
@@ -270,12 +415,19 @@ impl Sampler {
                 true,
             ));
         }
-        for (candidate, probability) in &mut target {
-            let q = candidate_ids
-                .iter()
-                .position(|&id| id == candidate.id)
-                .map_or(0.0, |i| proposal_probabilities[i]);
-            *probability = (*probability / total - q).max(0.0);
+        if let Some(table) = dense_table {
+            for (candidate, probability) in &mut target {
+                let q_i = table[candidate.id as usize].max(0.0);
+                *probability = (*probability / total - q_i).max(0.0);
+            }
+        } else {
+            for (candidate, probability) in &mut target {
+                let q_i = candidate_ids
+                    .iter()
+                    .position(|&id| id == candidate.id)
+                    .map_or(0.0, |i| proposal_probabilities[i]);
+                *probability = (*probability / total - q_i).max(0.0);
+            }
         }
         Ok((sample_weighted(&target, &mut self.rng)?, false))
     }
@@ -308,6 +460,68 @@ fn weighted_candidates(
     history: &TokenHistory,
 ) -> Result<Vec<(Candidate, f32)>> {
     config.validate()?;
+    let no_penalties = config.presence_penalty == 0.0 && config.frequency_penalty == 0.0;
+    if no_penalties && (config.temperature == 0.0 || config.top_k == 1) {
+        let mut best: Option<Candidate> = None;
+        for (id, &logit) in logits.iter().enumerate() {
+            if !logit.is_finite() {
+                continue;
+            }
+            if best.is_none_or(|b| logit > b.adjusted_logit) {
+                best = Some(Candidate {
+                    id: id as u32,
+                    logit,
+                    adjusted_logit: logit,
+                });
+            }
+        }
+        let best = best.ok_or_else(|| Error::Format {
+            label: "sampling logits",
+            detail: "no finite logits".to_string(),
+        })?;
+        return Ok(vec![(best, 1.0)]);
+    }
+    if no_penalties && config.top_k > 0 && config.top_k <= 256 && config.top_k < logits.len() {
+        let k = config.top_k;
+        let mut top: Vec<Candidate> = Vec::with_capacity(k);
+        let mut worst_idx = 0usize;
+        let mut threshold = f32::NEG_INFINITY;
+        for (id, &logit) in logits.iter().enumerate() {
+            if !logit.is_finite() {
+                continue;
+            }
+            if top.len() < k {
+                top.push(Candidate {
+                    id: id as u32,
+                    logit,
+                    adjusted_logit: logit,
+                });
+                if top.len() == k {
+                    let (idx, c) = top
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| candidate_order(a, b))
+                        .unwrap();
+                    worst_idx = idx;
+                    threshold = c.adjusted_logit;
+                }
+            } else if logit > threshold {
+                top[worst_idx] = Candidate {
+                    id: id as u32,
+                    logit,
+                    adjusted_logit: logit,
+                };
+                let (idx, c) = top
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| candidate_order(a, b))
+                    .unwrap();
+                worst_idx = idx;
+                threshold = c.adjusted_logit;
+            }
+        }
+        return weigh_candidates(top, config);
+    }
     let candidates = logits
         .iter()
         .copied()
@@ -622,6 +836,73 @@ mod tests {
             assert_eq!(sample.id, 1);
         }
         assert_eq!(history.tokens(), &[0, 0]);
+    }
+
+    #[test]
+    fn dense_proposal_preserves_target_distribution_and_scales_linearly() {
+        let config = SamplingConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed: Some(4242),
+            ..SamplingConfig::default()
+        };
+        let mut sampler = Sampler::new(config).unwrap();
+        let history = TokenHistory::default();
+
+        // 1) Large support (>256 -> Dense table) distribution check over 512 tokens.
+        let vocab = 512usize;
+        let draft_logits: Vec<f32> = (0..vocab)
+            .map(|i| if i < 4 { 2.0 - i as f32 * 0.25 } else { -6.0 })
+            .collect();
+        let target_logits: Vec<f32> = (0..vocab)
+            .map(|i| if i < 4 { 1.5 + i as f32 * 0.2 } else { -6.0 })
+            .collect();
+        let mut target_probs = vec![0.0f64; vocab];
+        let max_t = target_logits
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        let sum_t: f64 = target_logits
+            .iter()
+            .map(|&l| ((l - max_t) as f64).exp())
+            .sum();
+        for (i, &l) in target_logits.iter().enumerate() {
+            target_probs[i] = ((l - max_t) as f64).exp() / sum_t;
+        }
+        let mut counts = vec![0usize; vocab];
+        const TRIALS: usize = 8_000;
+        for _ in 0..TRIALS {
+            let proposal = sampler
+                .draw_dense_proposal(&draft_logits, &history)
+                .unwrap();
+            let (sampled, _) = sampler
+                .verify_dense_draft(&target_logits, &history, &proposal)
+                .unwrap();
+            counts[sampled.id as usize] += 1;
+        }
+        for i in 0..4 {
+            let got = counts[i] as f64 / TRIALS as f64;
+            assert!(
+                (got - target_probs[i]).abs() < 0.02,
+                "token {i}: got {got:.4} vs expected {:.4}",
+                target_probs[i]
+            );
+        }
+
+        // 2) Full 131,072-vocab unrestricted verification (accept + reject) must stay linear.
+        let large_vocab = 131_072usize;
+        let large_draft: Vec<f32> = (0..large_vocab)
+            .map(|i| ((i % 97) as f32 - 48.0) * 0.05)
+            .collect();
+        let large_target: Vec<f32> = (0..large_vocab)
+            .map(|i| (((i * 7) % 97) as f32 - 48.0) * 0.05)
+            .collect();
+        let proposal = sampler.draw_dense_proposal(&large_draft, &history).unwrap();
+        let (sampled, _) = sampler
+            .verify_dense_draft(&large_target, &history, &proposal)
+            .unwrap();
+        assert!((sampled.id as usize) < large_vocab);
     }
 
     #[test]

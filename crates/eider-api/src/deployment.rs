@@ -56,6 +56,8 @@ pub struct ServingDefaults {
 fn default_speculative_drafts(model_type: &str) -> usize {
     match model_type {
         "qwen3_8_flash_next" => 1,
+        // Dory 2.0 self-speculates with its own weights at draft_loops=1.
+        "dory2" => 3,
         // Inkling's verification reads every routed expert of its rows, so
         // short DSpark blocks maximize throughput.
         "inkling2_loop" => 4,
@@ -65,7 +67,7 @@ fn default_speculative_drafts(model_type: &str) -> usize {
 
 fn default_max_active_sequences(model_type: &str) -> usize {
     match model_type {
-        "flint" | "inkling2_loop" | "nemotron_decision" => 1,
+        "flint" | "dory2" | "inkling2_loop" | "nemotron_decision" => 1,
         "gemma4" => 4,
         _ => 8,
     }
@@ -95,6 +97,20 @@ const CATALOGUE: &[ModelSpec] = &[
         artifact_estimate_bytes: 0,
         defaults: ServingDefaults {
             served_model_name: "eider-dory1.0-4b",
+            max_context_tokens: 262_144,
+            prefill_token_capacity: 2_048,
+            step_expert_capacity: 240,
+        },
+    },
+    ModelSpec {
+        id: "dory2.0-4b-nvfp4",
+        repository: "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4",
+        revision: "f022d0a377748caa0442ee6b008d2b7f1113a7d2",
+        model_type: "dory2",
+        artifact_kind: ArtifactKind::None,
+        artifact_estimate_bytes: 0,
+        defaults: ServingDefaults {
+            served_model_name: "eider-dory2.0-4b",
             max_context_tokens: 262_144,
             prefill_token_capacity: 2_048,
             step_expert_capacity: 240,
@@ -426,6 +442,7 @@ pub async fn resolve_catalogue_model(id: &str, offline: bool) -> Result<Resolved
             "tokenizer.json".to_string(),
             "tokenizer_config.json".to_string(),
             "chat_template.jinja".to_string(),
+            "quantization_allocation.json".to_string(),
             "model.safetensors.index.json".to_string(),
             "*.safetensors".to_string(),
         ])
@@ -823,6 +840,7 @@ pub fn resolve_local_model(model_dir: impl Into<PathBuf>) -> Result<ResolvedMode
             | "inkling2_loop"
             | "bitnet"
             | "dory"
+            | "dory2"
             | "lfm2_moe"
             | "lfm3"
             | "bailing_hybrid"
@@ -858,13 +876,13 @@ pub fn resolve_local_model(model_dir: impl Into<PathBuf>) -> Result<ResolvedMode
                 "bitnet" => 4_096,
                 "bailing_hybrid" => 4_096,
                 "bonsai" => 65_536,
-                "qwen3_8_flash_next" | "dory" => 262_144,
+                "qwen3_8_flash_next" | "dory" | "dory2" => 262_144,
                 "nemotron_decision" => 131_072,
                 _ => 32_768,
             },
             prefill_token_capacity: match model_type.as_str() {
                 "flint" => 256,
-                "dory" => 2_048,
+                "dory" | "dory2" => 2_048,
                 "nemotron_decision" => 4_096,
                 "lfm2_moe" => 1_024,
                 "lfm3" => 256,

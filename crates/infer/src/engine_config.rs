@@ -1,5 +1,6 @@
 //! Inference-owned configuration for loading a model engine.
 
+use crate::dory2::Dory2KvCacheMode;
 use crate::nemotron_decision::NemotronDecisionAttentionLayout;
 use crate::nemotron3::Nemotron3StorageConfig;
 use crate::qwen3::qwen36::{Qwen36Bf16StorageConfig, Qwen36Fp8Storage};
@@ -39,8 +40,10 @@ pub struct InferenceEngineConfig {
     pub deepseek_expert_capacity: usize,
     /// Step BF16 storage policy.
     pub step_bf16_storage: Step37Bf16StorageConfig,
-    /// Dory recurrent loop override (checkpoint default when absent).
+    /// Dory / Dory 2.0 recurrent loop override (checkpoint default when absent).
     pub dory_loops: Option<usize>,
+    /// Dory 2.0 recurrent attention KV cache mode override (`per_loop` or `last_loop`).
+    pub dory2_kv_cache_mode: Option<Dory2KvCacheMode>,
     /// LFM2 matrix input precision.
     pub lfm2_compute_precision: eider_cuda::GemmPrecision,
     /// Nemotron storage policy.
@@ -69,6 +72,7 @@ impl InferenceEngineConfig {
             deepseek_expert_capacity: 8,
             step_bf16_storage: Step37Bf16StorageConfig::default(),
             dory_loops: None,
+            dory2_kv_cache_mode: None,
             lfm2_compute_precision: eider_cuda::GemmPrecision::F32,
             nemotron_storage: Nemotron3StorageConfig::default(),
             nemotron_decision_attention_layout: None,

@@ -3,6 +3,7 @@ use eider_api::decisions::DecisionCalibration;
 use eider_api::deployment::{ArtifactKind, resolve_catalogue_model, resolve_local_model};
 use eider_api::metrics::{TokenRateSampler, metrics as server_metrics};
 use eider_api::{ApiConfig, InferenceActor, InferenceActorConfig, serve_with_shutdown};
+use eider_inference::dory2::Dory2KvCacheMode;
 use eider_inference::metrics::metrics as infer_metrics;
 use eider_inference::nemotron_decision::NemotronDecisionAttentionLayout;
 use eider_inference::nemotron3::{
@@ -27,6 +28,21 @@ use tracing::info;
 
 const TOKEN_RATE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_LOG_FILTER: &str = "info,hf_xet=warn,xet_client=warn,xet_data=warn";
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Dory2KvCacheModeArg {
+    PerLoop,
+    LastLoop,
+}
+
+impl From<Dory2KvCacheModeArg> for Dory2KvCacheMode {
+    fn from(value: Dory2KvCacheModeArg) -> Self {
+        match value {
+            Dory2KvCacheModeArg::PerLoop => Self::PerLoop,
+            Dory2KvCacheModeArg::LastLoop => Self::LastLoop,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
 enum QwenBf16StorageArg {
@@ -307,9 +323,14 @@ struct Args {
     #[arg(long, value_enum, default_value_t = NemotronKvCacheStorageArg::F32)]
     nemotron_kv_cache: NemotronKvCacheStorageArg,
 
-    /// Dory recurrent loops (1 through 4); defaults to checkpoint configuration.
+    /// Dory / Dory 2.0 recurrent loops (1 through 4); defaults to checkpoint configuration.
     #[arg(long)]
     dory_loops: Option<usize>,
+
+    /// Dory 2.0 recurrent attention KV cache mode (`per-loop` or `last-loop`);
+    /// defaults to checkpoint configuration.
+    #[arg(long, value_enum)]
+    dory_kv_cache_mode: Option<Dory2KvCacheModeArg>,
 
     /// LFM2 matrix input precision; accumulation and sequence state remain F32.
     #[arg(long, value_enum, default_value_t = ComputePrecisionArg::F32)]
@@ -459,6 +480,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         lm_head: args.step_bf16_lm_head.into(),
     };
     actor_config.engine.dory_loops = args.dory_loops;
+    actor_config.engine.dory2_kv_cache_mode = args.dory_kv_cache_mode.map(Into::into);
     actor_config.engine.lfm2_compute_precision = args.lfm2_compute_precision.into();
     actor_config.engine.nemotron_storage = Nemotron3StorageConfig {
         bf16: args.nemotron_bf16_storage.into(),

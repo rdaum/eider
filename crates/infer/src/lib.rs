@@ -35,6 +35,9 @@ pub mod bitnet;
 /// Dory looped nGPT loading, generation, and decision readout.
 pub mod dory;
 
+/// Dory 2.0 looped hybrid Gated DeltaProduct + NoPE attention model.
+pub mod dory2;
+
 /// Liquid LFM2 MoE model loading and inference.
 pub mod lfm2;
 pub mod lfm3;

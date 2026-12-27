@@ -4,6 +4,7 @@
 pub(crate) mod core_oxide;
 pub(crate) mod deepseek4;
 pub(crate) mod dory;
+pub mod dory2;
 pub(crate) mod gemma4_attention;
 pub(crate) mod ggml_blocks;
 pub mod inkling2;

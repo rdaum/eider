@@ -30,6 +30,15 @@
           "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
         },
         {
+          "id": "eider-dory2.0-4b",
+          "name": "Dory 2.0 4B NVFP4",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 262144,
+          "maxTokens": 16384,
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        },
+        {
           "id": "eider-inkling2-mini-text",
           "name": "Inkling 2 Mini fixed-pass text",
           "reasoning": true,
@@ -361,6 +370,15 @@
           "input": ["text"],
           "contextWindow": 262144,
           "maxTokens": 8192,
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        },
+        {
+          "id": "eider-dory2.0-4b",
+          "name": "Dory 2.0 4B NVFP4",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 262144,
+          "maxTokens": 16384,
           "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
         },
         {

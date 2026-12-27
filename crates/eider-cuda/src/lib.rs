@@ -17,6 +17,7 @@ pub use kernels::dory::{
     DoryBranchPlan, DoryNorm, DoryProjection, dory_attention, dory_attention_workspace_len,
     dory_embedding, dory_linear, dory_norm, dory_rope_norm, dory_scale_logits,
 };
+pub use kernels::dory2;
 pub use kernels::ggml_blocks::{GgmlGemmWorkspace, GgmlWeights};
 pub use kernels::inkling2;
 pub use kernels::lfm3;

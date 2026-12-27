@@ -115,3 +115,7 @@ harness = false
 [[bench]]
 name = "qwen38_flash_next_mtp_moe"
 harness = false
+
+[[bench]]
+name = "dory2_decode"
+harness = false

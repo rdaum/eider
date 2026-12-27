@@ -4,10 +4,12 @@ use crate::bitnet::BitNetModel;
 use crate::bonsai::{BonsaiModel, load_chat_template as bonsai_chat_template};
 use crate::deepseek4::Deepseek4TextModel;
 use crate::dory::DoryModel;
+use crate::dory2::Dory2Model;
 use crate::execution::bitnet_serving::BitNetChatService;
 use crate::execution::bonsai_serving::BonsaiChatService;
 use crate::execution::deepseek4_serving::Deepseek4ChatService;
 use crate::execution::dory_serving::DoryChatService;
+use crate::execution::dory2_serving::Dory2ChatService;
 use crate::execution::flint_serving::FlintChatService;
 use crate::execution::gemma4_serving::Gemma4ChatService;
 use crate::execution::inkling2_serving::Inkling2ChatService;
@@ -50,6 +52,8 @@ pub enum CheckpointArchitecture {
     Flint,
     /// Dory normalized looped transformer.
     Dory,
+    /// Dory 2.0 looped hybrid Gated DeltaProduct + attention.
+    Dory2,
     /// Inkling 2 Mini fixed-pass text.
     Inkling2,
     /// Liquid LFM2 MoE.
@@ -119,6 +123,7 @@ pub fn checkpoint_architecture(model_dir: &Path) -> InferenceResult<CheckpointAr
     match config.model_type.as_str() {
         "flint" => Ok(CheckpointArchitecture::Flint),
         "dory" => Ok(CheckpointArchitecture::Dory),
+        "dory2" => Ok(CheckpointArchitecture::Dory2),
         "inkling2_loop" => Ok(CheckpointArchitecture::Inkling2),
         "lfm2_moe" => Ok(CheckpointArchitecture::Lfm2Moe),
         "lfm3" => Ok(CheckpointArchitecture::Lfm3),
@@ -167,6 +172,7 @@ pub fn with_loaded_engine<R>(
         nemotron_decision_attention_layout,
         lfm2_compute_precision,
         dory_loops,
+        dory2_kv_cache_mode,
         ..
     } = config;
     let architecture = checkpoint_architecture(&model_dir)?;
@@ -225,6 +231,17 @@ pub fn with_loaded_engine<R>(
                 ..scheduler
             };
             let mut service = DoryChatService::new(&model, &template, scheduler, sequence_cache)?;
+            Ok(run(&mut service, defaults))
+        }
+        CheckpointArchitecture::Dory2 => {
+            let model = Dory2Model::load(&model_dir, dory_loops, dory2_kv_cache_mode)?;
+            let scheduler = SchedulerConfig {
+                max_context_tokens: scheduler
+                    .max_context_tokens
+                    .min(model.config().max_position_embeddings),
+                ..scheduler
+            };
+            let mut service = Dory2ChatService::new(&model, &template, scheduler, sequence_cache)?;
             Ok(run(&mut service, defaults))
         }
         CheckpointArchitecture::Inkling2 => {

@@ -1267,6 +1267,19 @@ impl<T: DeviceRepr> DeviceBuffer<T> {
         Ok(buffer)
     }
 
+    /// Zeroes all elements of this allocation on `stream` without a host wait.
+    pub fn zero_on_stream(&mut self, stream: &CudaStream) -> Result<()> {
+        if self.len != 0 {
+            unsafe {
+                check_cuda(
+                    "cudaMemsetAsync",
+                    ffi::cudaMemsetAsync(self.ptr.cast(), 0, self.device_bytes(), stream.as_raw()),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Copies a device range into a new allocation on `stream` without zeroing it first.
     /// Order subsequent uses on this stream, or synchronize it before other uses.
     pub fn from_device_range_on_stream(
